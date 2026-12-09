@@ -82,6 +82,8 @@ pub fn text(rule: &str) -> Option<&'static str> {
             "A statement that can never execute because it follows an \
             unconditional terminator (`return`/`raise`/`break`/`continue`/`sys.exit()`) \
             in the same block. Confidence: certain — provable syntactically. \
+            Dead code holding a `yield` is not reported when the function yields \
+            nowhere else: that `yield` is what makes the function a generator. \
             Action: remove the dead statement."
         }
         "private-type-leak" => {

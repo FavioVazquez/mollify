@@ -439,6 +439,7 @@ impl PyParser {
         let mut ur = UnreachableVisitor {
             li: &li,
             out: Vec::new(),
+            funcs: Vec::new(),
         };
         ur.scan(&module.body);
         for stmt in &module.body {
@@ -1276,7 +1277,24 @@ fn class_attr_member(name: &str, range: TextRange, li: &LineIndex) -> ClassMembe
 struct UnreachableVisitor<'li> {
     li: &'li LineIndex,
     out: Vec<UnreachableCode>,
+    /// One entry per enclosing function, innermost last.
+    funcs: Vec<FuncYields>,
 }
+
+/// Yield bookkeeping for one function while its body is scanned.
+struct FuncYields {
+    /// `yield`/`yield from` expressions in the whole body (own scope only).
+    total: usize,
+    /// Start offsets of the ones that sit in unreachable tails (a set: a dead
+    /// block nested in another dead block must not count its yields twice).
+    dead: HashSet<TextSize>,
+    /// Unreachable tails that contain a `yield`, held back until the function
+    /// is done: if every yield of the function is dead, that dead `yield` is
+    /// what makes it a generator (`raise NotImplementedError; yield`), and
+    /// removing it would change behaviour, so it is not reported.
+    held: Vec<UnreachableCode>,
+}
+
 impl<'li> UnreachableVisitor<'li> {
     /// Inspect one suite (block) for a terminator followed by more statements.
     fn scan(&mut self, body: &[Stmt]) {
@@ -1284,10 +1302,18 @@ impl<'li> UnreachableVisitor<'li> {
             if let Some(term) = terminator_kind(stmt) {
                 if let Some(next) = body.get(i + 1) {
                     // Ignore a lone trailing string (rare) — still report code.
-                    self.out.push(UnreachableCode {
+                    let u = UnreachableCode {
                         line: line1(self.li, next.range().start()),
                         after: term,
-                    });
+                    };
+                    let dead_yields = yield_offsets(&body[i + 1..]);
+                    match self.funcs.last_mut() {
+                        Some(f) if !dead_yields.is_empty() => {
+                            f.dead.extend(dead_yields);
+                            f.held.push(u);
+                        }
+                        _ => self.out.push(u),
+                    }
                 }
                 break; // first terminator in the block is enough
             }
@@ -1296,9 +1322,24 @@ impl<'li> UnreachableVisitor<'li> {
 }
 impl<'a, 'li> Visitor<'a> for UnreachableVisitor<'li> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if let Stmt::FunctionDef(f) = stmt {
+            self.funcs.push(FuncYields {
+                total: yield_offsets(&f.body).len(),
+                dead: HashSet::new(),
+                held: Vec::new(),
+            });
+            self.scan(&f.body);
+            walk_stmt(self, stmt);
+            let f = self.funcs.pop().expect("pushed above");
+            if f.dead.len() < f.total {
+                // The function yields in reachable code too: it is a generator
+                // either way, so its dead yields really are removable.
+                self.out.extend(f.held);
+            }
+            return;
+        }
         // Scan every nested suite, then recurse.
         match stmt {
-            Stmt::FunctionDef(f) => self.scan(&f.body),
             Stmt::ClassDef(c) => self.scan(&c.body),
             Stmt::If(i) => {
                 self.scan(&i.body);
@@ -1333,6 +1374,36 @@ impl<'a, 'li> Visitor<'a> for UnreachableVisitor<'li> {
         }
         walk_stmt(self, stmt);
     }
+}
+
+/// Start offsets of the `yield` / `yield from` expressions in `body`, without
+/// entering nested functions, classes or lambdas (their yields belong to
+/// another scope).
+fn yield_offsets(body: &[Stmt]) -> Vec<TextSize> {
+    #[derive(Default)]
+    struct Counter(Vec<TextSize>);
+    impl<'a> Visitor<'a> for Counter {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Lambda(_) => {}
+                Expr::Yield(_) | Expr::YieldFrom(_) => {
+                    self.0.push(expr.range().start());
+                    walk_expr(self, expr);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut c = Counter::default();
+    for stmt in body {
+        c.visit_stmt(stmt);
+    }
+    c.0
 }
 
 /// If `stmt` unconditionally exits its block, return the terminator label.

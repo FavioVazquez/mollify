@@ -6,6 +6,14 @@ versioned by `schema_version` (currently `0.1`).
 
 ## Unreleased
 
+### Fixed
+- A `yield` after `raise` or `return` in a function that yields nowhere else
+  is not `unreachable-code`. It never runs, but it is what makes the function
+  a generator (`raise NotImplementedError` then `yield` in an abstract
+  `__iter__`, or a closed `async def __aiter__`), so deleting it changes what
+  the function does. When the function also yields in reachable code, the dead
+  `yield` is still reported.
+
 ## 0.2.2 - 2026-09-22
 
 ### Fixed
