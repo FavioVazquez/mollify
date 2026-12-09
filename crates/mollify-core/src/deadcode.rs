@@ -1556,6 +1556,41 @@ def view():
     }
 
     #[test]
+    fn keeps_the_yield_that_makes_a_function_a_generator() {
+        // A `yield` after `raise` never runs, but it is what makes the function
+        // a generator: deleting it changes behaviour (an `async def` becomes a
+        // coroutine that `async for` rejects). Only report such a tail when the
+        // function also yields somewhere reachable.
+        let d = temp("unreach_gen");
+        write(&d, "__main__.py", "import lib\nlib.f()\n");
+        write(
+            &d,
+            "lib.py",
+            "def f():\n    raise NotImplementedError\n    yield b''\n\n\
+             async def g():\n    raise RuntimeError\n    yield\n\n\
+             def h(x):\n    if x:\n        raise ValueError\n        yield from ()\n    else:\n        return\n        yield 1\n\n\
+             async def i():\n    yield b'a'\n    raise KeyboardInterrupt\n    yield b'b'\n\n\
+             def j():\n    def inner():\n        yield 1\n    raise ValueError\n    yield 2\n\n\
+             def k(c):\n    yield 0\n    raise ValueError\n    if c:\n        return\n        yield 1\n",
+        );
+        let files = discover_python_files(&d);
+        let g = ModuleGraph::build(&d, &files);
+        let f = analyze(&g);
+        let lines: Vec<u32> = f
+            .iter()
+            .filter(|x| x.rule == "unreachable-code")
+            .map(|x| x.location.line)
+            .collect();
+        // f, g and h only yield in dead code, so none of it is reported. `i`
+        // already yields on line 18, so its dead `yield` on line 20 is reported.
+        // `j`'s only yield of its own is dead (`inner`'s yield is another scope).
+        // `k` yields on line 29, so both of its dead tails (31 and 33) are
+        // reported; the inner tail's yield is not counted twice.
+        assert_eq!(lines, vec![20, 31, 33], "got {lines:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn flags_duplicate_reexport_in_init() {
         let d = temp("dupexport");
         write(
